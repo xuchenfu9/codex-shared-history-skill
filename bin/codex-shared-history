@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: codex-shared-history <command> [options]
+
+Commands:
+  scan [--json]
+  search <query>
+  export <session-id>
+  continue [--dry-run] <session-id-or-query>
+EOF
+}
+
+fail() {
+  printf 'error: %s\n' "$1" >&2
+  exit 1
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
+}
+
+repo_root() {
+  if [ -n "${CODEX_SHARED_HISTORY_ROOT:-}" ]; then
+    printf '%s\n' "$CODEX_SHARED_HISTORY_ROOT"
+    return
+  fi
+  dirname "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+}
+
+db_path() {
+  if [ -n "${CODEX_SHARED_HISTORY_DB:-}" ]; then
+    printf '%s\n' "$CODEX_SHARED_HISTORY_DB"
+    return
+  fi
+  printf '%s\n' "$HOME/.codex/state_5.sqlite"
+}
+
+codex_bin() {
+  if [ -n "${CODEX_SHARED_HISTORY_CODEX_BIN:-}" ]; then
+    printf '%s\n' "$CODEX_SHARED_HISTORY_CODEX_BIN"
+    return
+  fi
+  command -v codex || true
+}
+
+scan_json() {
+  local db
+  db="$(db_path)"
+  [ -f "$db" ] || fail "Codex state database not found at $db"
+
+  sqlite3 -json "$db" "
+    SELECT
+      id,
+      title,
+      first_user_message,
+      cwd,
+      model_provider,
+      model,
+      created_at,
+      updated_at,
+      rollout_path
+    FROM threads
+    WHERE archived = 0
+    ORDER BY updated_at DESC;
+  "
+}
+
+scan_plain() {
+  scan_json | jq -r '.[] | "\(.id)\t\(.model_provider)\t\(.updated_at)\t\(.title)\t\(.cwd)"'
+}
+
+session_json() {
+  local session_id
+  session_id="$1"
+  [ -n "$session_id" ] || fail "session id is required"
+
+  scan_json | jq -c --arg session_id "$session_id" '
+    map(select(.id == $session_id)) | first
+  '
+}
+
+resolve_session_row() {
+  local selector exact
+  selector="$1"
+  [ -n "$selector" ] || fail "session selector is required"
+
+  exact="$(session_json "$selector")"
+  if [ "$exact" != "null" ]; then
+    printf '%s\n' "$exact"
+    return
+  fi
+
+  scan_json | jq -c --arg selector "$selector" '
+    ($selector | ascii_downcase) as $q |
+    map(.score =
+      ((.title // "" | ascii_downcase | contains($q)) as $t |
+       (.first_user_message // "" | ascii_downcase | contains($q)) as $m |
+       (.cwd // "" | ascii_downcase | contains($q)) as $c |
+       (.model_provider // "" | ascii_downcase | contains($q)) as $p |
+       (if $t then 100 else 0 end) +
+       (if $m then 60 else 0 end) +
+       (if $c then 20 else 0 end) +
+       (if $p then 10 else 0 end))) |
+    map(select(.score > 0)) |
+    sort_by(-.score, -.updated_at) |
+    first
+  '
+}
+
+rollout_path_for_session() {
+  local selector session_row raw_path base_root
+  selector="$1"
+  session_row="$(resolve_session_row "$selector")"
+  [ "$session_row" != "null" ] || fail "unknown session selector: $selector"
+
+  raw_path="$(printf '%s\n' "$session_row" | jq -r '.rollout_path')"
+  [ -n "$raw_path" ] || fail "session has no rollout path: $selector"
+  if [[ "$raw_path" = /* ]]; then
+    printf '%s\n' "$raw_path"
+    return
+  fi
+
+  base_root="$(repo_root)"
+  printf '%s/%s\n' "$base_root" "$raw_path"
+}
+
+search_plain() {
+  local query
+  query="$1"
+  [ -n "$query" ] || fail "search query is required"
+
+  scan_json | jq -r --arg query "$query" '
+    ($query | ascii_downcase) as $q |
+    map(.score =
+      ((.title // "" | ascii_downcase | contains($q)) as $t |
+       (.first_user_message // "" | ascii_downcase | contains($q)) as $m |
+       (.cwd // "" | ascii_downcase | contains($q)) as $c |
+       (.model_provider // "" | ascii_downcase | contains($q)) as $p |
+       (if $t then 100 else 0 end) +
+       (if $m then 60 else 0 end) +
+       (if $c then 20 else 0 end) +
+       (if $p then 10 else 0 end))) |
+    map(select(.score > 0)) |
+    sort_by(-.score, -.updated_at) |
+    .[] |
+    "\(.id)\t\(.model_provider)\t\(.title)\t\(.cwd)"
+  '
+}
+
+export_summary() {
+  local session_id rollout_path resolved_id row title provider cwd
+  session_id="$1"
+  rollout_path="$(rollout_path_for_session "$session_id")"
+  [ -f "$rollout_path" ] || fail "transcript file not found: $rollout_path"
+  row="$(resolve_session_row "$session_id")"
+  resolved_id="$(printf '%s\n' "$row" | jq -r '.id')"
+  title="$(printf '%s\n' "$row" | jq -r '.title')"
+  provider="$(printf '%s\n' "$row" | jq -r '.model_provider')"
+  cwd="$(printf '%s\n' "$row" | jq -r '.cwd')"
+
+  jq -r \
+    --arg session_id "$resolved_id" \
+    --arg title "$title" \
+    --arg provider "$provider" \
+    --arg cwd "$cwd" '
+    def message_text:
+      .payload.content[0].text // .payload.content[0].input_text // .payload.content[0].output_text // "";
+    def noise_user_message($text):
+      ($text | startswith("<environment_context>")) or
+      ($text | startswith("# AGENTS.md instructions")) or
+      ($text | startswith("<INSTRUCTIONS>")) or
+      ($text | startswith("# Repository Guidelines"));
+    def meaningful_messages:
+      [
+        .[] |
+        select(.type == "response_item" and .payload.type == "message") |
+        {
+          role: .payload.role,
+          text: message_text
+        } |
+        select(.role == "user" or .role == "assistant") |
+        select(.text != "") |
+        select(.role != "user" or (noise_user_message(.text) | not))
+      ];
+    [
+      "session_id: \($session_id)",
+      "title: \($title)",
+      "model_provider: \($provider)",
+      "cwd: \($cwd)",
+      (
+        first(
+          meaningful_messages[] |
+          select(.role == "user") |
+          .text
+        ) | "first_user: \(.)"
+      ),
+      (
+        first(
+          meaningful_messages[] |
+          select(.role == "assistant") |
+          .text
+        ) | "first_assistant: \(.)"
+      ),
+      "transcript_excerpt:",
+      (
+        meaningful_messages[0:8][] |
+        "  \(.role): \(.text | split("\n") | join(" "))"
+      )
+    ] | .[]
+  ' <(jq -s '.' "$rollout_path")
+}
+
+render_import_prompt() {
+  local selector row
+  selector="$1"
+  row="$(resolve_session_row "$selector")"
+  [ "$row" != "null" ] || fail "unknown session selector: $selector"
+
+  cat <<EOF
+Please continue local Codex work after an account switch.
+
+This is a local transcript import, not a cloud-side resume. Treat the following local session details as the prior context and continue from the latest known state.
+
+$(export_summary "$selector")
+EOF
+}
+
+continue_dry_run() {
+  local selector row strategy
+  selector="$1"
+  row="$(resolve_session_row "$selector")"
+  [ "$row" != "null" ] || fail "unknown session selector: $selector"
+
+  if [ -z "${CODEX_SHARED_HISTORY_DISABLE_FORK:-}" ] && [ -n "$(codex_bin)" ]; then
+    strategy="fork"
+  elif [ -z "${CODEX_SHARED_HISTORY_DISABLE_RESUME:-}" ] && [ -n "$(codex_bin)" ]; then
+    strategy="resume"
+  else
+    strategy="import"
+  fi
+
+  printf 'session_id: %s\n' "$(printf '%s\n' "$row" | jq -r '.id')"
+  printf 'title: %s\n' "$(printf '%s\n' "$row" | jq -r '.title')"
+  printf 'strategy: %s\n' "$strategy"
+}
+
+continue_live() {
+  local selector row resolved_id cwd codex strategy prompt
+  selector="$1"
+  row="$(resolve_session_row "$selector")"
+  [ "$row" != "null" ] || fail "unknown session selector: $selector"
+
+  codex="$(codex_bin)"
+  [ -n "$codex" ] || fail "codex CLI not found"
+
+  resolved_id="$(printf '%s\n' "$row" | jq -r '.id')"
+  cwd="$(printf '%s\n' "$row" | jq -r '.cwd')"
+
+  if [ -z "${CODEX_SHARED_HISTORY_DISABLE_FORK:-}" ]; then
+    if "$codex" fork "$resolved_id"; then
+      return
+    fi
+  fi
+
+  if [ -z "${CODEX_SHARED_HISTORY_DISABLE_RESUME:-}" ]; then
+    if "$codex" resume "$resolved_id"; then
+      return
+    fi
+  fi
+
+  strategy="import"
+  prompt="$(render_import_prompt "$selector")"
+  if [ -n "$cwd" ] && [ "$cwd" != "null" ]; then
+    "$codex" -C "$cwd" "$prompt"
+    return
+  fi
+
+  "$codex" "$prompt"
+}
+
+main() {
+  require_cmd sqlite3
+  require_cmd jq
+
+  local command
+  command="${1:-}"
+  case "$command" in
+    scan)
+      shift || true
+      case "${1:-}" in
+        --json) scan_json ;;
+        "") scan_plain ;;
+        *) fail "unknown scan option: $1" ;;
+      esac
+      ;;
+    search)
+      shift || true
+      search_plain "${1:-}"
+      ;;
+    export)
+      shift || true
+      export_summary "${1:-}"
+      ;;
+    continue)
+      shift || true
+      case "${1:-}" in
+        --dry-run)
+          shift || true
+          continue_dry_run "${1:-}"
+          ;;
+        *)
+          continue_live "${1:-}"
+          ;;
+      esac
+      ;;
+    ""|-h|--help|help)
+      usage
+      ;;
+    *)
+      fail "unknown command: $command"
+      ;;
+  esac
+}
+
+main "$@"
