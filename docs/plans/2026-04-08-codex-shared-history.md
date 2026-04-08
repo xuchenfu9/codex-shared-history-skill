@@ -4,7 +4,7 @@
 
 **Goal:** Build a standalone Codex skill and helper CLI that unify local Codex history across `cc switch` account changes and continue old work under the current account.
 
-**Architecture:** Query Codex's local `state_5.sqlite` plus session JSONL transcripts, expose a small CLI for scan/search/continue/export, and wrap it in a skill that teaches Codex how to use the tool after account switches. Continue operations prefer `codex fork`, then `codex resume`, then transcript-based reconstruction.
+**Architecture:** Query Codex's local `state_5.sqlite` plus session JSONL transcripts, expose a small CLI for scan/search/continue/export, and wrap it in a skill that teaches Codex how to use the tool after account switches. Continue operations prefer `codex fork`, then `codex resume`, then transcript-based reconstruction. For users who want old-account threads back in the Codex Desktop sidebar, add a reversible local metadata rewrite that normalizes `threads.model_provider` to the current provider.
 
 **Tech Stack:** POSIX shell, `sqlite3`, `jq`, Codex CLI, Markdown skill docs
 
@@ -257,6 +257,45 @@ Run:
 Expected: PASS
 
 ### Task 9: Prepare GitHub sharing
+
+### Task 10: Add reversible sidebar merge support
+
+**Files:**
+- Modify: `bin/codex-shared-history`
+- Create: `tests/test-sidebar-merge.sh`
+- Modify: `README.md`
+- Modify: `skill/codex-shared-history/SKILL.md`
+
+**Step 1: Write the failing test**
+
+`tests/test-sidebar-merge.sh` should assert that:
+
+- `sidebar-merge --json` previews old-provider threads without modifying the SQLite DB
+- `sidebar-merge --apply --json` rewrites matching `threads.model_provider` rows to the current provider
+- `sidebar-rollback --json <manifest>` restores the original providers from the manifest
+
+**Step 2: Run test to verify it fails**
+
+Run: `bash tests/test-sidebar-merge.sh`
+Expected: FAIL because the sidebar merge commands do not exist yet.
+
+**Step 3: Write minimal implementation**
+
+Add:
+
+- current-provider detection from `config.toml`
+- dry-run preview output
+- automatic backup directory + manifest generation on apply
+- rollback command that restores providers from the manifest
+
+**Step 4: Run tests to verify it passes**
+
+Run:
+
+- `bash tests/test-sidebar-merge.sh`
+- `bash tests/test-docs.sh`
+
+Expected: PASS
 
 **Files:**
 - Modify: `README.md`

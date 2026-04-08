@@ -32,6 +32,7 @@ Assume the helper repository lives at `~/src/codex-shared-history-skill`:
 ~/src/codex-shared-history-skill/bin/codex-shared-history search switch
 ~/src/codex-shared-history-skill/bin/codex-shared-history export <session-id>
 ~/src/codex-shared-history-skill/bin/codex-shared-history continue <session-id-or-query>
+~/src/codex-shared-history-skill/bin/codex-shared-history sidebar-merge --cwd "$PWD"
 ```
 
 ## Continue Flow
@@ -44,8 +45,22 @@ The helper uses this order:
 
 The third path is explicit local transcript import. It rehydrates context from the local JSONL transcript and asks the current Codex account to continue from that imported context.
 
+## Sidebar Merge Flow
+
+Use this when old threads can still be read by id but do not appear in the current Codex Desktop sidebar after an account switch.
+
+The helper uses this order:
+
+1. `sidebar-merge` without `--apply` to preview which threads would be re-tagged
+2. `sidebar-merge --apply` to rewrite local `threads.model_provider` values to the current provider
+3. restart Codex Desktop so the sidebar reloads the merged local thread pool
+4. `sidebar-rollback <manifest-path>` if you need to restore the old provider tags
+
+This is a local visibility repair. It does not change cloud ownership of any Codex conversation.
+
 ## Common Mistakes
 
 - Expecting the tool to rewrite Codex cloud history ownership
 - Running it before `codex`, `sqlite3`, or `jq` are installed
 - Forgetting that the imported fallback creates a new thread rather than reviving the original cloud thread
+- Running `sidebar-merge --apply` without checking the dry-run preview first

@@ -35,7 +35,8 @@ The user gets a standalone Codex skill plus helper commands that provide:
 - a unified local session index across account switches,
 - searchable history by thread title, first user message, cwd, provider, and timestamp,
 - a "continue this under my current account" flow,
-- a transcript fallback that starts a new thread with a concise imported context summary.
+- a transcript fallback that starts a new thread with a concise imported context summary,
+- an optional sidebar merge flow that rewrites local provider tags so old-account threads appear in the current desktop sidebar.
 
 ## Approaches Considered
 
@@ -50,6 +51,10 @@ Rejected as a primary design. There is no verified public migration/import path 
 ### 3. Unify local history and continue under the current account
 
 Chosen. Local transcripts are present and queryable. `codex resume` and `codex fork` already operate on local session ids. This gives a robust, shareable workflow with clear failure handling.
+
+### 4. Normalize local provider tags for sidebar visibility
+
+Chosen as an additional local-only workflow. Investigation against the live Codex app server showed that `thread/read` can still access old-provider threads, while the default `thread/list` response for the current workspace excludes them unless their `model_provider` matches the active account. Rewriting `threads.model_provider` locally is therefore enough to make those threads visible in the current sidebar. This must be guarded by automatic backups plus an explicit rollback manifest.
 
 ## Architecture
 
@@ -87,6 +92,19 @@ The fallback explicitly tells the user that this is a local reconstruction, not 
 ### 3. Codex Skill Wrapper
 
 The skill documents when to use the tool, how to discover prior threads, and how to continue work safely after an account switch. The skill will call the helper CLI rather than embedding complex shell logic inline.
+
+### 4. Sidebar Merge Engine
+
+The helper adds a local metadata repair flow:
+
+1. detect the current provider from `~/.codex/config.toml`
+2. find local threads whose `model_provider` differs from the current provider
+3. preview those candidates in dry-run mode
+4. on apply:
+   - back up `state_5.sqlite`
+   - emit a manifest containing thread ids and original providers
+   - rewrite the selected rows to the current provider
+5. restore old providers with a rollback command if needed
 
 ## Command Surface
 

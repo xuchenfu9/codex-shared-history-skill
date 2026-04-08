@@ -10,6 +10,8 @@ Commands:
   search <query>
   export <session-id>
   continue [--dry-run] <session-id-or-query>
+  sidebar-merge [--apply] [--json] [--cwd <path>] [--current-provider <provider>] [--include-archived]
+  sidebar-rollback [--json] <manifest-path>
 EOF
 }
 
@@ -36,6 +38,30 @@ db_path() {
     return
   fi
   printf '%s\n' "$HOME/.codex/state_5.sqlite"
+}
+
+config_path() {
+  if [ -n "${CODEX_SHARED_HISTORY_CONFIG:-}" ]; then
+    printf '%s\n' "$CODEX_SHARED_HISTORY_CONFIG"
+    return
+  fi
+  printf '%s\n' "$HOME/.codex/config.toml"
+}
+
+session_index_path() {
+  if [ -n "${CODEX_SHARED_HISTORY_SESSION_INDEX:-}" ]; then
+    printf '%s\n' "$CODEX_SHARED_HISTORY_SESSION_INDEX"
+    return
+  fi
+  printf '%s\n' "$HOME/.codex/session_index.jsonl"
+}
+
+backup_base() {
+  if [ -n "${CODEX_SHARED_HISTORY_BACKUP_BASE:-}" ]; then
+    printf '%s\n' "$CODEX_SHARED_HISTORY_BACKUP_BASE"
+    return
+  fi
+  printf '%s\n' "$HOME/.codex/shared-history-backups"
 }
 
 codex_bin() {
@@ -281,6 +307,301 @@ continue_live() {
   "$codex" "$prompt"
 }
 
+sql_quote() {
+  printf "%s" "$1" | sed "s/'/''/g"
+}
+
+determine_current_provider() {
+  local explicit_provider config provider
+  explicit_provider="${1:-}"
+  if [ -n "$explicit_provider" ]; then
+    printf '%s\n' "$explicit_provider"
+    return
+  fi
+
+  config="$(config_path)"
+  [ -f "$config" ] || fail "Codex config not found at $config"
+  provider="$(sed -nE 's/^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$config" | head -n 1)"
+  [ -n "$provider" ] || fail "could not determine model_provider from $config"
+  printf '%s\n' "$provider"
+}
+
+sidebar_merge_candidates_json() {
+  local current_provider cwd include_archived db escaped_provider cwd_clause archived_clause
+  current_provider="$1"
+  cwd="$2"
+  include_archived="$3"
+  db="$(db_path)"
+  [ -f "$db" ] || fail "Codex state database not found at $db"
+
+  escaped_provider="$(sql_quote "$current_provider")"
+  archived_clause='archived = 0'
+  if [ "$include_archived" = "1" ]; then
+    archived_clause='1 = 1'
+  fi
+
+  cwd_clause='1 = 1'
+  if [ -n "$cwd" ]; then
+    cwd_clause="cwd = '$(sql_quote "$cwd")'"
+  fi
+
+  sqlite3 -json "$db" "
+    SELECT
+      id,
+      title,
+      first_user_message,
+      cwd,
+      model_provider AS from_provider,
+      '${escaped_provider}' AS to_provider,
+      created_at,
+      updated_at,
+      rollout_path
+    FROM threads
+    WHERE model_provider != '${escaped_provider}'
+      AND ${archived_clause}
+      AND ${cwd_clause}
+    ORDER BY updated_at DESC;
+  "
+}
+
+write_sidebar_manifest() {
+  local manifest_path current_provider cwd include_archived candidates_json db config
+  manifest_path="$1"
+  current_provider="$2"
+  cwd="$3"
+  include_archived="$4"
+  candidates_json="$5"
+  db="$(db_path)"
+  config="$(config_path)"
+
+  jq -n \
+    --arg created_at "$(date -u +%FT%TZ)" \
+    --arg db_path "$db" \
+    --arg config_path "$config" \
+    --arg current_provider "$current_provider" \
+    --arg cwd "$cwd" \
+    --argjson include_archived "$include_archived" \
+    --argjson candidates "$candidates_json" '
+      {
+        version: 1,
+        created_at: $created_at,
+        db_path: $db_path,
+        config_path: $config_path,
+        current_provider: $current_provider,
+        filters: {
+          cwd: (if $cwd == "" then null else $cwd end),
+          include_archived: ($include_archived == 1)
+        },
+        candidates: $candidates
+      }
+    ' >"$manifest_path"
+}
+
+backup_sidebar_state() {
+  local backup_dir db config session_index
+  backup_dir="$1"
+  db="$(db_path)"
+  config="$(config_path)"
+  session_index="$(session_index_path)"
+
+  mkdir -p "$backup_dir"
+  cp "$db" "$backup_dir/state_5.sqlite"
+  if [ -f "$config" ]; then
+    cp "$config" "$backup_dir/config.toml"
+  fi
+  if [ -f "$session_index" ]; then
+    cp "$session_index" "$backup_dir/session_index.jsonl"
+  fi
+}
+
+apply_sidebar_manifest() {
+  local manifest_path mode db sql_file
+  manifest_path="$1"
+  mode="$2"
+  db="$(db_path)"
+  sql_file="$(mktemp)"
+
+  {
+    printf 'BEGIN IMMEDIATE;\n'
+    if [ "$mode" = "merge" ]; then
+      jq -r '.candidates[] | [.id, .to_provider] | @tsv' "$manifest_path" |
+        while IFS=$'\t' read -r id provider; do
+          printf "UPDATE threads SET model_provider = '%s' WHERE id = '%s';\n" \
+            "$(sql_quote "$provider")" \
+            "$(sql_quote "$id")"
+        done
+    else
+      jq -r '.candidates[] | [.id, .from_provider] | @tsv' "$manifest_path" |
+        while IFS=$'\t' read -r id provider; do
+          printf "UPDATE threads SET model_provider = '%s' WHERE id = '%s';\n" \
+            "$(sql_quote "$provider")" \
+            "$(sql_quote "$id")"
+        done
+    fi
+    printf 'COMMIT;\n'
+  } >"$sql_file"
+
+  sqlite3 "$db" <"$sql_file"
+  rm -f "$sql_file"
+}
+
+render_sidebar_merge_output() {
+  local mode current_provider cwd candidates_json backup_dir manifest_path include_archived
+  mode="$1"
+  current_provider="$2"
+  cwd="$3"
+  candidates_json="$4"
+  backup_dir="$5"
+  manifest_path="$6"
+  include_archived="$7"
+
+  jq -n \
+    --arg mode "$mode" \
+    --arg current_provider "$current_provider" \
+    --arg cwd "$cwd" \
+    --arg backup_dir "$backup_dir" \
+    --arg manifest_path "$manifest_path" \
+    --argjson include_archived "$include_archived" \
+    --argjson candidates "$candidates_json" '
+      {
+        mode: $mode,
+        current_provider: $current_provider,
+        cwd: (if $cwd == "" then null else $cwd end),
+        include_archived: ($include_archived == 1),
+        candidate_count: ($candidates | length),
+        updated_count: (if $mode == "apply" then ($candidates | length) else 0 end),
+        backup_dir: (if $backup_dir == "" then null else $backup_dir end),
+        manifest_path: (if $manifest_path == "" then null else $manifest_path end),
+        candidates: $candidates
+      }
+    '
+}
+
+render_sidebar_merge_plain() {
+  local mode current_provider cwd candidates_json backup_dir manifest_path
+  mode="$1"
+  current_provider="$2"
+  cwd="$3"
+  candidates_json="$4"
+  backup_dir="$5"
+  manifest_path="$6"
+
+  printf 'mode: %s\n' "$mode"
+  printf 'current_provider: %s\n' "$current_provider"
+  if [ -n "$cwd" ]; then
+    printf 'cwd: %s\n' "$cwd"
+  fi
+  printf 'candidate_count: %s\n' "$(printf '%s\n' "$candidates_json" | jq 'length')"
+  if [ -n "$backup_dir" ]; then
+    printf 'backup_dir: %s\n' "$backup_dir"
+  fi
+  if [ -n "$manifest_path" ]; then
+    printf 'manifest_path: %s\n' "$manifest_path"
+  fi
+  printf '%s\n' "$candidates_json" | jq -r '.[] | "\(.id)\t\(.from_provider) -> \(.to_provider)\t\(.cwd)\t\(.title)"'
+}
+
+sidebar_merge() {
+  local apply_mode json_mode cwd include_archived explicit_provider current_provider
+  local candidates_json timestamp backup_dir manifest_path
+  apply_mode=0
+  json_mode=0
+  include_archived=0
+  cwd=''
+  explicit_provider=''
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --apply)
+        apply_mode=1
+        ;;
+      --json)
+        json_mode=1
+        ;;
+      --cwd)
+        shift || fail "missing value for --cwd"
+        cwd="${1:-}"
+        [ -n "$cwd" ] || fail "missing value for --cwd"
+        ;;
+      --current-provider)
+        shift || fail "missing value for --current-provider"
+        explicit_provider="${1:-}"
+        [ -n "$explicit_provider" ] || fail "missing value for --current-provider"
+        ;;
+      --include-archived)
+        include_archived=1
+        ;;
+      *)
+        fail "unknown sidebar-merge option: $1"
+        ;;
+    esac
+    shift || true
+  done
+
+  current_provider="$(determine_current_provider "$explicit_provider")"
+  candidates_json="$(sidebar_merge_candidates_json "$current_provider" "$cwd" "$include_archived")"
+
+  if [ "$apply_mode" = "1" ]; then
+    timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    backup_dir="$(backup_base)/sidebar-merge-${timestamp}"
+    manifest_path="$backup_dir/manifest.json"
+    backup_sidebar_state "$backup_dir"
+    write_sidebar_manifest "$manifest_path" "$current_provider" "$cwd" "$include_archived" "$candidates_json"
+    apply_sidebar_manifest "$manifest_path" merge
+    if [ "$json_mode" = "1" ]; then
+      render_sidebar_merge_output apply "$current_provider" "$cwd" "$candidates_json" "$backup_dir" "$manifest_path" "$include_archived"
+    else
+      render_sidebar_merge_plain apply "$current_provider" "$cwd" "$candidates_json" "$backup_dir" "$manifest_path"
+    fi
+    return
+  fi
+
+  if [ "$json_mode" = "1" ]; then
+    render_sidebar_merge_output dry-run "$current_provider" "$cwd" "$candidates_json" '' '' "$include_archived"
+  else
+    render_sidebar_merge_plain dry-run "$current_provider" "$cwd" "$candidates_json" '' ''
+  fi
+}
+
+sidebar_rollback() {
+  local json_mode manifest_path candidate_count
+  json_mode=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json)
+        json_mode=1
+        shift || true
+        ;;
+      *)
+        manifest_path="$1"
+        shift || true
+        break
+        ;;
+    esac
+  done
+
+  [ -n "${manifest_path:-}" ] || fail "manifest path is required"
+  [ -f "$manifest_path" ] || fail "manifest not found: $manifest_path"
+
+  candidate_count="$(jq '.candidates | length' "$manifest_path")"
+  apply_sidebar_manifest "$manifest_path" rollback
+
+  if [ "$json_mode" = "1" ]; then
+    jq -n \
+      --arg manifest_path "$manifest_path" \
+      --argjson restored_count "$candidate_count" '
+        {
+          manifest_path: $manifest_path,
+          restored_count: $restored_count
+        }
+      '
+  else
+    printf 'manifest_path: %s\n' "$manifest_path"
+    printf 'restored_count: %s\n' "$candidate_count"
+  fi
+}
+
 main() {
   require_cmd sqlite3
   require_cmd jq
@@ -315,6 +636,14 @@ main() {
           continue_live "${1:-}"
           ;;
       esac
+      ;;
+    sidebar-merge)
+      shift || true
+      sidebar_merge "$@"
+      ;;
+    sidebar-rollback)
+      shift || true
+      sidebar_rollback "$@"
       ;;
     ""|-h|--help|help)
       usage
